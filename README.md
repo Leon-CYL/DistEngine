@@ -33,28 +33,21 @@ modal setup
 
 ### 2. Run the benchmark
 
-Final optimized configuration with work stealing:
+Run one timed pass on four A100-80GB GPUs. By default, the launcher generates
+256 synthetic requests with seed 0 and independently samples input and output
+lengths from 100 to 1,024 tokens. It prints the observed output tokens per second.
 
 ```bash
-modal run src/Modal/run_capacity.py --output results/optimized-final
+modal run src/Modal/run_capacity.py
 ```
 
-Baseline without work stealing:
+Use the same seed with `--no-stealing` to compare scheduling policies. Supply a
+new `--output` directory to optionally save the full and per-pass JSON reports.
 
-```bash
-modal run src/Modal/run_capacity.py --no-stealing --output results/baseline-final
-```
+## Project documentation
 
-Both commands use four A100-80GB GPUs, NCCL, vectorized KV updates, batch 64, 256 simultaneous requests, 64 output tokens and three passes. GPU runs incur charges. Use a new output directory for each run.
-
-## View results
-
-Results are saved **on your computer**:
-
-- `results/optimized-final/baseline.json`: full optimized report.
-- `results/baseline-final/baseline.json`: full no-stealing baseline report.
-- `run-00.json`, `run-01.json` and `run-02.json` in each directory: individual passes.
-
+- [Version log](Log.md)
+- [Implementation and benchmarking guide](ENGINE_IMPLEMENTATION_GUIDE.md)
 
 ## References
 

@@ -1,7 +1,5 @@
-"""TinyLlama baseline and work-stealing comparisons on four A100s."""
+"""Benchmark a seeded random backlog on four A100s."""
 
-import math
-import json
 from pathlib import Path
 
 import modal
@@ -28,24 +26,26 @@ if modal.is_local():
 
 
 @app.function(
-    image=image, gpu="A100-80GB:4", cpu=8, memory=65536, timeout=600, volumes={"/cache": cache}
+    image=image, gpu="A100-80GB:4", cpu=8, memory=65536, timeout=900, volumes={"/cache": cache}
 )
-def benchmark(files, payload, provenance, repeats, sample_interval, thresholds, engine_config):
+def benchmark(payload, provenance, stealing):
     from utils.benchmark import run_benchmark
-    from distengine.metric import LatencyLimits
-    from utils.freeze_workload import MODEL_ID, REVISION
 
-    manifest = json.loads(files["manifest.json"])
-    if manifest["model_id"] != MODEL_ID or manifest["revision"] != REVISION:
-        raise ValueError("Frozen inputs do not match the pinned model")
     report = run_benchmark(
         payload,
-        repeats=repeats,
-        interval_s=sample_interval,
-        limits=LatencyLimits(**thresholds),
+        repeats=1,
+        interval_s=0.5,
         provenance=provenance,
-        frozen_files=files,
-        **engine_config,
+        num_blocks=2048,
+        block_size=16,
+        max_held_requests=4,
+        warmup_requests=1,
+        gpu_family="A100",
+        min_gpu_memory_gib=75,
+        decode_batch_size=64,
+        stealing_enabled=stealing,
+        check_reference=False,
+        max_run_s=600,
     )
     cache.commit()
     return report
@@ -53,85 +53,43 @@ def benchmark(files, payload, provenance, repeats, sample_interval, thresholds, 
 
 @app.local_entrypoint()
 def main(
-    workload_dir: str = "workloads/baseline",
     num_requests: int = 256,
-    output_tokens: int = 64,
-    batch_sizes: str = "64",
-    repeats: int = 3,
-    max_run_seconds: float = 90.0,
-    num_blocks: int = 2048,
+    max_input_len: int = 1024,
+    max_output_len: int = 1024,
+    seed: int = 0,
     stealing: bool = True,
-    output: str = "results/capacity-final",
+    output: str = "",
 ):
-    """Measure a simultaneous backlog, reusing four GPU actors across the sweep."""
+    """Warm up and measure a single backlog of variable-length requests."""
     import sys
 
     root = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(root / "src"))
-    from utils.benchmark_io import frozen_inputs, source_identity, save_report
-    from utils.capacity import make_backlog, summarize_capacity
+    from utils.benchmark_io import save_report, source_identity
+    from utils.capacity import random_backlog
 
-    batches = [int(value) for value in batch_sizes.split(",")]
-    if not batches or len(set(batches)) != len(batches) or min(batches) <= 0:
-        raise ValueError("Provide distinct positive batch sizes")
-    if (
-        repeats <= 0
-        or num_blocks <= 0
-        or not math.isfinite(max_run_seconds)
-        or max_run_seconds <= 0
-    ):
-        raise ValueError("Repeats, KV blocks and measured deadline must be positive")
-    if repeats * len(batches) * max_run_seconds > 300:
-        raise ValueError("Keep the measured sweep budget at most 300s to allow setup within 600s")
-    if Path(output).exists():
+    if output and Path(output).exists():
         raise ValueError("Choose a new output directory")
-    files = frozen_inputs(root, workload_dir)
-    payload = make_backlog(json.loads(files["mixed-v1.json"]), num_requests, output_tokens)
+    payload = random_backlog(num_requests, max_input_len, max_output_len, seed)
+    report = benchmark.remote(payload, source_identity(root), stealing)
+    if output:
+        save_report(report, output)
+
+    run = report["runs"][0]
+    metrics = run["request_metrics"]
+    status = "Complete" if run["complete"] else "Partial"
     print(
-        f"Capacity: 4 A100-80GB GPUs, float32/nccl; {num_requests} simultaneous requests; "
-        f"{output_tokens} output tokens; batches {batches}; stealing={stealing}"
+        f"{status}: {len(run['outputs'])}/{num_requests} requests, "
+        f"{metrics['observed_output_tokens']} tokens, {metrics['duration_s']:.2f}s, "
+        f"{metrics['observed_output_tokens_per_s']:.2f} tokens/s"
     )
-    print(
-        "GPU runs incur charges. Setup/reference/warm-up are excluded from measured throughput; "
-        "600s overall timeout includes all work. Partial runs are not full-drain results."
-    )
-    report = benchmark.remote(
-        files,
-        payload,
-        source_identity(root),
-        repeats,
-        0.5,
-        dict(ttft_s=2.0, tpot_s=0.1, e2e_s=10.0),
-        dict(
-            prefill_workers=2,
-            decode_workers=2,
-            stealing_enabled=stealing,
-            batch_sizes=batches,
-            decode_batch_size=batches[0],
-            num_blocks=num_blocks,
-            block_size=16,
-            max_held_requests=4,
-            warmup_requests=4,
-            gpu_family="A100",
-            min_gpu_memory_gib=75,
-            max_run_s=max_run_seconds,
-        ),
-    )
-    report["capacity_workload"] = dict(
-        arrivals="all at zero",
-        num_requests=num_requests,
-        output_tokens=output_tokens,
-        eos_disabled=True,
-        source_workload=workload_dir,
-    )
-    report["capacity_summary"] = summarize_capacity(report)
-    save_report(report, output)
-    print("Batch | completed passes | mean observed output tokens/s")
-    for row in report["capacity_summary"]:
+    e2e = metrics["latencies"]["e2e_s"]
+    if e2e["count"]:
         print(
-            f"{row['batch_size']:5} | {row['complete_passes']}/{row['passes']} | "
-            f"{row['observed_tokens_per_s']:.2f}"
+            f"End-to-end latency ({e2e['count']} completed requests): "
+            f"p50 {e2e['p50']:.3f}s, p95 {e2e['p95']:.3f}s, p99 {e2e['p99']:.3f}s"
         )
-    print(f"Report saved: {output}/baseline.json")
-    if report["correctness_failed"]:
-        raise RuntimeError("Output mismatch: diagnostic report saved")
+    else:
+        print("End-to-end latency unavailable (0 completed requests)")
+    if not run["complete"]:
+        raise RuntimeError("Capacity benchmark reached its time limit before draining")

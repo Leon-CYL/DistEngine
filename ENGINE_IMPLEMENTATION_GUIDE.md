@@ -1,4 +1,4 @@
-# DistEngine progress
+# DistEngine implementation and benchmarking guide
 
 Current implementation, reviewed October 20, 2026. All listed stages are complete.
 Stage 23 is omitted by request. Generated workloads and results are local files
@@ -351,13 +351,9 @@ effort; a diagnostic failure is recorded and mandatory NCCL probes still run.
 
 ## Saturation measurement
 
-`src/Modal/run_capacity.py` reuses the online harness and GPU actors for a decode
-batch sweep with simultaneous arrivals and fixed output lengths (EOS disabled).
-It retains float32 cached-reference validation, NCCL preflight, telemetry and KV
-cleanup. KV blocks are configurable independently of the online baseline.
-Reports retain the derived workload and per-batch summaries. A partial pass stops
-the sweep; observed token throughput is distinct from full-drain throughput.
-Local CPU sweep checks passed; GPU capacity numbers require a new Modal run.
+The Version 1.0 capacity experiment used simultaneous arrivals and fixed output
+lengths. The current capacity launcher uses a seeded synthetic workload with
+variable prompt and output lengths. See the saturation benchmark below.
 
 ## Decode profiling
 
@@ -388,10 +384,9 @@ GPU workers now always use device-resident NCCL handoff. Removed the transport
 selector and GPU-to-CPU staging and CPU-to-GPU import copies. CPU-only smoke
 workers still exchange native CPU tensors. Batched decode requires shared KV
 storage and uses the vectorized path; the legacy independent-storage loop was
-removed. The capacity command defaults to the final batch-64, 256-request,
-64-output-token, three-pass configuration with stealing enabled. Online benchmarks
-and the coordinator default to batch 64 and stealing. The no-stealing switch
-remains only to reproduce the documented baseline. Saved reports are preserved.
+removed. Version 1.0 used a batch limit of 64, 256 simultaneous requests,
+64 output tokens per request, and three passes for its capacity comparison.
+The current capacity benchmark is described below.
 
 ## Benchmark and profiling guide
 
@@ -399,21 +394,19 @@ Moved from README.md to keep the project introduction concise.
 
 ## Saturation benchmark
 
-The final configuration is now the default: 256 simultaneous requests, 64 output
-tokens each with EOS disabled, batch limit 64, three passes, 2,048 KV blocks per
-worker, float32, NCCL, vectorized KV updates and work stealing. Use a fresh output
-directory for each run:
+The capacity launcher generates 256 simultaneous requests by default, using
+seed 0, random token IDs, independently sampled input and output lengths from
+100 to 1,024 tokens, and EOS disabled. It runs one warm-up request and one timed
+pass with a decode batch limit of 64 and work stealing enabled.
 
 ```bash
-modal run src/Modal/run_capacity.py --output results/optimized-final
+modal run src/Modal/run_capacity.py
 ```
 
-Results are local in `results/optimized-final/baseline.json` and per-pass files.
-Inspect `capacity_summary` for throughput and completion, and `runs` for latency,
-GPU activity and exact-output checks. Each pass has a 90-second measured limit;
-a partial pass stops the run. Setup/reference/warm-up are excluded from measured
-throughput but included in the 600-second function timeout. GPU jobs incur charges.
-Workload size and batch-sweep options remain available for further experiments.
+Use `--no-stealing` to run the same workload with stealing disabled. Supply a new
+`--output` directory to save the JSON reports. The launcher prints observed output
+throughput and flags partial passes. The capacity path skips cached reference
+generation. The online benchmark still performs token-level reference checks.
 
 ## Batched KV updates
 

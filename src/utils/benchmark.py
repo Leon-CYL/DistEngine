@@ -102,7 +102,7 @@ def run_benchmark(
     decode_workers=2,
     stealing_enabled=False,
     compare_stealing=False,
-    batch_sizes=None,
+    check_reference=True,
 ):
     if type(repeats) is not int or repeats <= 0 or interval_s <= 0:
         raise ValueError("Repeat count and sampling interval must be positive")
@@ -128,15 +128,6 @@ def run_benchmark(
     if compare_stealing and stealing_enabled:
         raise ValueError("Choose compare_stealing or stealing_enabled, not both")
     kv_transport = "cpu" if cpu else "nccl"
-    if batch_sizes is not None:
-        if (
-            compare_stealing
-            or not batch_sizes
-            or any(type(b) is not int or b <= 0 for b in batch_sizes)
-        ):
-            raise ValueError(
-                "Batch sweep requires positive batch sizes and a single stealing policy"
-            )
     total_workers = prefill_workers + decode_workers
     limits = limits or LatencyLimits(2, 0.1, 10)
     workload = _workload_from_dict(workload_payload)
@@ -185,27 +176,28 @@ def run_benchmark(
         model = load_model(device)
         model_id, revision = MODEL_ID, REVISION
     expected = {}
-    from distengine.paged_kv_cache import PagedKVCache
+    if check_reference:
+        from distengine.paged_kv_cache import PagedKVCache
 
-    config = model.config
-    with torch.inference_mode():
-        for prompt, output, eos in sorted(keys):
-            required = (len(prompt) + output + block_size - 1) // block_size
-            cache = PagedKVCache(
-                num_layers=config.num_hidden_layers,
-                num_kv_heads=config.num_key_value_heads or config.num_attention_heads,
-                head_dim=config.hidden_size // config.num_attention_heads,
-                num_physical_blocks=required,
-                block_size=block_size,
-                block_table=list(range(required)),
-                device=device,
-                dtype=torch.float32,
-            )
-            ids = generate_greedy_cached(
-                model, torch.tensor([prompt], device=device), output, eos, cache
-            )[0].tolist()
-            expected[(prompt, output, eos)] = ids
-    del cache
+        config = model.config
+        with torch.inference_mode():
+            for prompt, output, eos in sorted(keys):
+                required = (len(prompt) + output + block_size - 1) // block_size
+                cache = PagedKVCache(
+                    num_layers=config.num_hidden_layers,
+                    num_kv_heads=config.num_key_value_heads or config.num_attention_heads,
+                    head_dim=config.hidden_size // config.num_attention_heads,
+                    num_physical_blocks=required,
+                    block_size=block_size,
+                    block_table=list(range(required)),
+                    device=device,
+                    dtype=torch.float32,
+                )
+                ids = generate_greedy_cached(
+                    model, torch.tensor([prompt], device=device), output, eos, cache
+                )[0].tolist()
+                expected[(prompt, output, eos)] = ids
+        del cache
     if not cpu:
         del model
         gc.collect()
@@ -302,8 +294,8 @@ def run_benchmark(
         else:
             placement = [w.info() for w in workers]
         modes = comparison_order(repeats) if compare_stealing else [stealing_enabled] * repeats
-        plan = [(mode, batch) for batch in (batch_sizes or [decode_batch_size]) for mode in modes]
-        for run, (mode, batch) in enumerate(plan):
+        batch = decode_batch_size
+        for run, mode in enumerate(modes):
             factory = Coordinator
             scheduling = dict(decode_batch_size=batch)
             scheduling["stealing_enabled"] = mode
@@ -363,7 +355,7 @@ def run_benchmark(
             if not complete and max_run_s is None:
                 raise RuntimeError("Missing request completions")
             validation = {"checked_sequences": 0, "mismatches": []}
-            samples = list(outputs)
+            samples = outputs if check_reference else ()
             requests = {r.request_id: r for r in workload.requests}
             for result in samples:
                 request = requests[result["request_id"]]
@@ -441,7 +433,7 @@ def run_benchmark(
             )
             label = "MISMATCH" if validation["mismatches"] else "PASS" if complete else "PARTIAL"
             print(
-                f"{label} run {run + 1}/{len(plan)}: batch={batch}, {len(outputs)}/{len(workload.requests)} completed, "
+                f"{label} run {run + 1}/{len(modes)}: batch={batch}, {len(outputs)}/{len(workload.requests)} completed, "
                 f"{request_report['duration_s']:.3f}s; {observed_tokens} tokens "
                 f"({request_report['observed_output_tokens_per_s']:.2f} tokens/s)",
                 flush=True,
@@ -461,12 +453,6 @@ def run_benchmark(
         )
         correctness_failed = any(r["validation"]["status"] == "failed" for r in reports)
         return {
-            "capacity_by_batch": {
-                str(batch): aggregate_runs([r for r in reports if r["decode_batch_size"] == batch])
-                for batch in batch_sizes
-            }
-            if batch_sizes
-            else None,
             "stage": 22 if compare_stealing else 21,
             "correctness_failed": correctness_failed,
             "status": "correctness-failed"
@@ -490,7 +476,7 @@ def run_benchmark(
             "model": model_id,
             "revision": revision,
             "dtype": "float32",
-            "reference": "float32 cached greedy",
+            "reference": "float32 cached greedy" if check_reference else None,
             "python": platform.python_version(),
             "torch": torch.__version__,
             "ray": None if cpu else ray.__version__,
@@ -513,8 +499,7 @@ def run_benchmark(
                 "executed_repeats": len(reports),
                 "warmup_policy": "longest prompt, unchanged output limit/EOS",
                 "compare_stealing": compare_stealing,
-                "planned_measured_passes": len(plan),
-                "batch_sizes": batch_sizes,
+                "planned_measured_passes": len(modes),
                 "goodput_limits": asdict(limits),
                 "required_gpu_family": gpu_family,
                 "min_gpu_memory_gib": min_gpu_memory_gib,
