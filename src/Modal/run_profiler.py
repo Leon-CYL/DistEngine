@@ -1,6 +1,5 @@
-"""TinyLlama baseline and work-stealing comparisons on four A100s."""
+"""Profile DistEngine's batched decode path on one A100."""
 
-import math
 import json
 from pathlib import Path
 
@@ -48,7 +47,8 @@ def measure(prompts, config):
 @app.local_entrypoint()
 def main(
     workload_dir: str = "workloads/baseline",
-    batch_size: int = 64,
+    workload_report: str = "",
+    batch_size: int = 20,
     warmup_steps: int = 4,
     timing_steps: int = 16,
     trace_steps: int = 2,
@@ -72,18 +72,22 @@ def main(
     )
     if any(value <= 0 for value in config.values()) or trace_steps > timing_steps:
         raise ValueError("Use positive sizes and trace_steps <= timing_steps")
-    files = frozen_inputs(root, workload_dir)
-    payload = json.loads(files["mixed-v1.json"])
+    if workload_report:
+        payload = json.loads(Path(workload_report).read_text())["workload"]
+    else:
+        payload = json.loads(frozen_inputs(root, workload_dir)["mixed-v1.json"])
     prompts = [item["prompt_token_ids"] for item in payload["requests"]]
     provenance = source_identity(root)
     print("One A100-80GB; float32; isolated decode microprofile. GPU runs incur charges.")
     artifacts = measure.remote(prompts, config)
     report = json.loads(artifacts["report.json"])
     report["provenance"] = provenance
+    report["workload_source"] = workload_report or workload_dir
     artifacts["report.json"] = json.dumps(report, indent=2).encode()
     directory = Path(output)
     directory.mkdir(parents=True, exist_ok=False)
     for name, data in artifacts.items():
         (directory / name).write_bytes(data)
     print(artifacts["operators.txt"].decode())
+    print(f"Padding in traced decode steps: {report['trace_padding_fraction']:.1%}")
     print(f"Profile saved locally: {output}")

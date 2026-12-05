@@ -109,6 +109,9 @@ class Coordinator(_MetricsHooks):
             )
         self.metrics = metrics
         self.decode_batch_size = decode_batch_size
+        self.decode_context_lengths: dict[str, int] = {}
+        self.decode_context_slots = 0
+        self.decode_padded_slots = 0
         self.poll_timeout_s = poll_timeout_s
         self.waiting: list[deque[Submission]] = [deque() for _ in self.sources]
         self.decode_ready: list[deque[str]] = [deque() for _ in self.targets]
@@ -278,18 +281,25 @@ class Coordinator(_MetricsHooks):
             elif operation in ("step", "step_batch"):
                 target = index - len(self.sources)
                 if error is None:
+                    lengths = [self.decode_context_lengths[rid] for rid in context]
+                    occupied = sum(lengths)
+                    self.decode_context_slots += occupied
+                    self.decode_padded_slots += len(lengths) * max(lengths) - occupied
                     results = [result] if operation == "step" else result
                     for rid, item in zip(context, results):
                         self.decode_ready[target].remove(rid)
                         if item["status"] == "FINISHED":
+                            del self.decode_context_lengths[rid]
                             self.completed.append(item)
                         else:
+                            self.decode_context_lengths[rid] += 1
                             self.decode_ready[target].append(rid)
                         self._record_result(item)
                 else:
                     for rid in context:
                         if rid not in envelope["state"]["active_request_ids"]:
                             self.decode_ready[target].remove(rid)
+                            del self.decode_context_lengths[rid]
                             self._record_retired(rid, error)
             elif operation == "import":
                 source, target = self._transfers.pop(context)
@@ -305,6 +315,9 @@ class Coordinator(_MetricsHooks):
                 )
                 if error is None:
                     self.decode_assignments[context] = target
+                    self.decode_context_lengths[context] = (
+                        len(result["prompt_token_ids"]) + len(result["generated_token_ids"])
+                    )
                     self.decode_ready[target].append(context)
                     self.pending_releases[context] = source
             elif operation == "release":

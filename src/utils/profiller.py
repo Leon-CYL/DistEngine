@@ -15,6 +15,7 @@ from distengine.worker import DecodeWorker
 from distengine.request import Request
 from distengine.paged_kv_cache import BatchedPagedKVCache, PagedKVCache
 from layers.attention import Attention
+from layers.linear import Linear
 
 
 @contextmanager
@@ -30,9 +31,12 @@ def decode_ranges(model, sampler):
 
     with ExitStack() as stack:
         for owner, method, label in (
-            (BatchedPagedKVCache, "append", "decode/kv_append_gather_pad"),
+            (BatchedPagedKVCache, "__init__", "decode/kv_index_build"),
+            (BatchedPagedKVCache, "_write_layer", "decode/kv_write"),
+            (BatchedPagedKVCache, "_gather_layer", "decode/kv_gather_pad"),
             (PagedKVCache, "read", "decode/kv_read"),
             (Attention, "forward", "decode/attention"),
+            (Linear, "forward", "decode/linear"),
             (model, "forward", "decode/model_forward"),
             (type(sampler), "forward", "decode/greedy_sampling"),
         ):
@@ -145,6 +149,23 @@ def profile_decode(
         table = prof.key_averages().table(
             sort_by="self_cuda_time_total" if cuda else "self_cpu_time_total", row_limit=40
         )
+        components = {
+            event.key.removeprefix("decode/"): {
+                "calls": event.count,
+                "cpu_total_ms_per_step": event.cpu_time_total / (1000 * trace_steps),
+                "device_total_ms_per_step": (
+                    event.device_time_total / (1000 * trace_steps) if cuda else None
+                ),
+            }
+            for event in prof.key_averages()
+            if event.key.startswith("decode/")
+        }
+        context_lengths = [
+            [len(prompt) + warmup_steps + step + 1 for prompt in selected]
+            for step in range(trace_steps)
+        ]
+        padded_slots = sum(batch_size * max(lengths) for lengths in context_lengths)
+        used_slots = sum(sum(lengths) for lengths in context_lengths)
         with tempfile.TemporaryDirectory() as temp:
             trace_path = Path(temp) / "decode.json"
             prof.export_chrome_trace(str(trace_path))
@@ -160,6 +181,9 @@ def profile_decode(
             torch_version=torch.__version__,
             batch_size=batch_size,
             prompt_lengths=[len(p) for p in selected],
+            trace_context_lengths=context_lengths,
+            trace_padding_fraction=(padded_slots - used_slots) / padded_slots,
+            components=components,
             warmup_steps=warmup_steps,
             timing_steps=timing_steps,
             trace_steps=trace_steps,
@@ -171,11 +195,13 @@ def profile_decode(
             mean_cuda_event_ms=statistics.mean(event_ms) if event_ms else None,
             median_cuda_event_ms=statistics.median(event_ms) if event_ms else None,
             peak_allocated_bytes=torch.cuda.max_memory_allocated(device) if cuda else None,
+            peak_reserved_bytes=torch.cuda.max_memory_reserved(device) if cuda else None,
             profile_matches_unprofiled=actual == expected if expected is not None else None,
             caveats=[
                 "Profiler overhead affects the trace, not the separate timing pass.",
                 "CUDA events measure stream elapsed time, including gaps; not pure kernel time.",
                 "Context length grows each step; this is not full-engine throughput.",
+                "Component totals are inclusive. Nested ranges overlap and must not be summed.",
             ],
         )
         release()

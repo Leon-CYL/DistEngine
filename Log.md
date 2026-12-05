@@ -17,60 +17,50 @@ Reported averages over three passes per configuration on four A100-80GB GPUs (tw
 | Average request throughput | 11.64 requests/s | 14.15 requests/s | +21.6% |
 | Average runtime | 21.994 s | 18.095 s | −17.7% |
 
-## Random workload benchmark
+## Version 1.1
 
-Single pass per policy on four A100-80GB GPUs (two prefill and two decode).
-Seed 0 generated 256 simultaneous requests with independently sampled prompt
-and output lengths of 100–1,024 tokens, EOS disabled, and a decode batch limit
-of 64 per worker.
+- Standardized benchmark reporting for output tokens/s, requests/s, runtime, request completion, TTFT, TPOT, end-to-end latency, and per-GPU utilization and memory.
+- Added a reproducible seeded random workload with independently sampled prompt and output lengths.
+- Made eight A100-80GB GPUs the default capacity benchmark layout, with two prefill workers, six decode workers, and decode-pull KV handoff.
 
-All three runs replayed the same workload on separate four-GPU Modal allocations.
-DistEngine used two prefill and two decode GPUs. vLLM used four-way tensor
-parallelism with a scheduler-wide limit of 64 active sequences.
+### Eight-GPU random workload benchmark
 
-| Metric | DistEngine, stealing on | DistEngine, stealing off | vLLM |
+| Metric | DistEngine (2 prefill / 6 decode) | vLLM (TP=8) |
+| --- | ---: | ---: |
+| Completed requests | 256/256 | 256/256 |
+| Input tokens | 142,827 | 142,827 |
+| Output tokens | 133,966 | 133,966 |
+| Runtime (s) | 100.091 | 173.798 |
+| Output throughput (tokens/s) | 1,338.45 | 770.82 |
+| Request throughput (requests/s) | 2.558 | 1.473 |
+| Output tokens/s per allocated GPU | 167.31 | 96.35 |
+| Decode KV padding | 38.3% | Unmeasured |
+
+DistEngine delivered **73.6% higher output throughput** and
+**42.4% shorter runtime** than the tested vLLM configuration.
+
+#### Request latency
+
+| Metric | p50 | p95 | p99 |
 | --- | ---: | ---: | ---: |
-| Completed requests | 256/256 | 256/256 | 256/256 |
-| Input tokens | 142,827 | 142,827 | 142,827 |
-| Output tokens | 133,966 | 133,966 | 133,966 |
-| Runtime (s) | 287.727 | 233.014 | 184.352 |
-| Output throughput (tokens/s) | 465.60 | 574.93 | 726.69 |
-| Request throughput (requests/s) | 0.890 | 1.099 | 1.389 |
-| TTFT p50 / p95 / p99 (s) | 86.555 / 202.692 / 211.815 | 68.398 / 164.463 / 173.624 | Unmeasured |
-| TPOT p50 / p95 / p99 (ms) | 106.407 / 148.749 / 194.014 | 88.700 / 126.566 / 147.965 | Unmeasured |
-| End-to-end latency p50 / p95 / p99 (s) | 143.310 / 256.947 / 273.482 | 115.638 / 211.082 / 219.859 | Unmeasured |
-| Prefill queue wait p50 / p95 / p99 (s) | 86.270 / 202.177 / 211.346 | 67.858 / 164.133 / 173.300 | Unmeasured |
-| KV handoff p50 / p95 / p99 (ms) | 22.362 / 32.183 / 42.390 | 15.796 / 22.266 / 24.681 | N/A |
-| Prefill requests stolen | 1 | 0 | N/A |
-| Actual decode batch size (mean / max) | 20.0 / 30 | 20.4 / 31 | Unmeasured |
+| Time to first token | 24.386 s | 46.011 s | 49.201 s |
+| Time per output token | 62.120 ms | 81.811 ms | 84.864 ms |
+| End-to-end latency | 57.717 s | 89.681 s | 94.935 s |
+| Prefill queue wait | 23.929 s | 45.565 s | 48.644 s |
+| KV handoff | 16.884 ms | 23.926 ms | 51.286 ms |
 
-### GPU utilization and memory
+The offline vLLM launcher measured aggregate timing. The latency and GPU metrics
+in this section describe the DistEngine pass.
 
-Values are per GPU. Utilization and memory are sampled during the timed run.
-Each GPU reported 80 GiB of total memory. vLLM GPU utilization and memory were
-unmeasured.
+#### GPU utilization and memory
 
-| Run | Worker | Mean GPU utilization | Mean memory used (GiB) | Peak sampled memory (GiB) | Peak sampled KV occupancy |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Stealing on | Prefill GPU 1 | 8.5% | 7.25 | 7.25 | 10.4% |
-| Stealing on | Prefill GPU 0 | 10.3% | 9.06 | 9.18 | 11.3% |
-| Stealing on | Decode GPU 2 | 43.5% | 43.66 | 58.43 | 100.0% |
-| Stealing on | Decode GPU 3 | 45.4% | 38.50 | 42.88 | 100.0% |
-| Stealing off | Prefill GPU 0 | 10.9% | 7.67 | 7.67 | 11.1% |
-| Stealing off | Prefill GPU 1 | 10.2% | 8.67 | 8.77 | 11.3% |
-| Stealing off | Decode GPU 2 | 53.3% | 39.82 | 44.79 | 100.0% |
-| Stealing off | Decode GPU 3 | 55.3% | 42.19 | 53.02 | 100.0% |
-
-### End-to-end latency by output length
-
-| Output tokens | Completed per run | Stealing on p50 / p95 / p99 (s) | Stealing off p50 / p95 / p99 (s) | vLLM |
-| --- | ---: | ---: | ---: | ---: |
-| 100–255 | 56 | 120.890 / 214.784 / 233.951 | 96.080 / 177.626 / 193.348 | Unmeasured |
-| 256–511 | 79 | 127.810 / 249.589 / 255.343 | 100.635 / 203.577 / 207.781 | Unmeasured |
-| 512–767 | 60 | 150.356 / 256.305 / 263.341 | 119.972 / 210.911 / 213.480 | Unmeasured |
-| 768–1024 | 61 | 178.357 / 271.667 / 285.070 | 147.607 / 218.050 / 229.935 | Unmeasured |
-
-vLLM delivered 26.4% higher output throughput than DistEngine with stealing off
-in these single runs. The offline vLLM launcher measured aggregate timing.
-
-[Work-stealing Modal run](https://modal.com/apps/leonlin0106/main/ap-SLtX7hkDjUVyoskM4u70uQ) · [No-stealing Modal run](https://modal.com/apps/leonlin0106/main/ap-YYulBxWa6XRsQmlzeOw8o4) · [vLLM Modal run](https://modal.com/apps/leonlin0106/main/ap-f0ibwKXV7h0bnLOElODbEL)
+| Worker | GPU utilization, mean / peak | GPU memory, mean / peak (GiB) | Peak sampled KV occupancy | Worker busy time | Decode batch, mean / max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill GPU 0 | 23.3% / 66% | 9.26 / 9.31 | 8.5% | 45.2% | — |
+| Prefill GPU 1 | 22.4% / 53% | 10.14 / 10.29 | 8.6% | 48.3% | — |
+| Decode GPU 2 | 50.4% / 68% | 21.59 / 27.73 | 100.0% | 88.7% | 13.0 / 27 |
+| Decode GPU 3 | 50.4% / 66% | 22.84 / 29.08 | 99.9% | 87.9% | 12.8 / 25 |
+| Decode GPU 4 | 42.3% / 66% | 15.53 / 19.72 | 82.6% | 77.5% | 9.2 / 23 |
+| Decode GPU 5 | 48.1% / 68% | 23.27 / 29.93 | 98.7% | 81.4% | 13.5 / 28 |
+| Decode GPU 6 | 49.3% / 65% | 16.80 / 20.53 | 92.3% | 84.8% | 12.5 / 26 |
+| Decode GPU 7 | 52.7% / 67% | 18.53 / 23.69 | 99.9% | 92.1% | 12.0 / 27 |

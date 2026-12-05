@@ -218,8 +218,8 @@ prefill queue wait, submission delay, throughput, failures and joint-SLO goodput
 `telemetry.py` records worker activity, queues, KV occupancy and sampled
 nvidia-smi utilization. Worker busy fraction is not GPU utilization.
 `src/utils/benchmark.py` performs warm-up, float32 cached-reference checks,
-measurement and cleanup; `src/Modal/run_benchmark.py` launches two prefill plus
-two decode A100-80GB actors. Defaults: three passes, batch four, 128 blocks × 16
+measurement and cleanup. The original benchmark ran two prefill and two
+decode A100-80GB actors. Defaults: three passes, batch four, 128 blocks × 16
 tokens, holding four, warm-up four, 0.5-second sampling, no measured deadline and
 600-second overall Modal timeout. Output directories are chosen at launch.
 
@@ -249,56 +249,21 @@ correctness and performance must be checked in a fresh run.
 Status: complete.
 
 Code is organized into `src/distengine/`, `src/models/`, `src/layers/`,
-`src/utils/` and the online Modal benchmark launcher. README includes the architecture
+`src/utils/` and the Modal benchmark launchers. README includes the architecture
 diagram, setup, benchmark commands, results, limitations, future work and
 references. Runtime validation, benchmark output checks and KV cleanup checks
 remain in the active implementation.
 
 ## Run the GPU benchmark
 
-Run from the repository root after installing dependencies and authenticating
-Modal as described in README.md. The frozen workload should exist at
-`workloads/baseline/` (200 Poisson requests, 5 RPS, up to 16 output tokens).
-
-Recommended comparison: both policies on the same four loaded GPU actors,
-three passes per policy (six measured passes total):
+Run from the repository root after setup. DistEngine uses two prefill workers
+and six decode workers. vLLM replays the saved workload with eight-way tensor
+parallelism.
 
 ```bash
-modal run src/Modal/run_benchmark.py \
-  --workload-dir workloads/baseline \
-  --compare-stealing --decode-batch-size 4 \
-  --repeats 3 --max-run-seconds 0 \
-  --output results/float32-paired
+modal run src/Modal/run_capacity.py --output results/v1.1-distengine
+modal run src/Modal/run_vllm.py --report results/v1.1-distengine/baseline.json
 ```
-
-For independent baseline and stealing runs:
-
-```bash
-modal run src/Modal/run_benchmark.py \
-  --workload-dir workloads/baseline \
-  --no-stealing --decode-batch-size 4 \
-  --repeats 3 --max-run-seconds 0 \
-  --output results/float32-baseline
-
-modal run src/Modal/run_benchmark.py \
-  --workload-dir workloads/baseline \
-  --decode-batch-size 64 \
-  --repeats 3 --max-run-seconds 0 \
-  --output results/float32-work-stealing
-```
-
-Choose unused output directories. Reports are saved locally as `baseline.json`
-and `run-00.json`, `run-01.json`, etc. In the paired report compare
-`comparison.no-stealing` and `comparison.stealing`. Each run includes outputs,
-request metrics, worker activity, GPU samples and cleanup state in the full
-report. An output mismatch or cleanup failure raises an error.
-
-Configuration: two prefill + two decode A100-80GB GPUs, float32, 128 KV blocks
-of 16 tokens per worker, holding capacity four, four warm-up requests per pass,
-and 0.5-second sampling. Zero disables the measured deadline; the overall Modal
-function timeout remains 600 seconds and includes setup, warm-up and all passes.
-GPU runs incur charges. Separate allocations can vary in execution speed;
-prefer paired measurements when evaluating the effect of stealing.
 
 ## Validation and limitations
 
@@ -334,13 +299,7 @@ at the selected 5-RPS load does not establish maximum serving capacity.
   nested tensor envelopes, acknowledgment, actor reuse and cleanup. A100/NCCL
   performance and numerical validation have not been run for this change.
 
-```bash
-modal run src/Modal/run_benchmark.py \
-  --workload-dir workloads/baseline \
-  --stealing \
-  --decode-batch-size 64 --repeats 1 --max-run-seconds 0 \
-  --output results/nccl-work-stealing
-```
+
 
 GPU-to-CPU staging has been removed. Historical saved reports remain unchanged. Link-level
 routing (NVLink/PCIe/network) is hardware-dependent; no RDMA claim is made.
@@ -396,17 +355,20 @@ Moved from README.md to keep the project introduction concise.
 
 The capacity launcher generates 256 simultaneous requests by default, using
 seed 0, random token IDs, independently sampled input and output lengths from
-100 to 1,024 tokens, and EOS disabled. It runs one warm-up request and one timed
-pass with a decode batch limit of 64 and work stealing enabled.
+100 to 1,024 tokens, and EOS disabled. It runs on eight A100-80GB GPUs with two
+prefill workers, six decode workers, and work stealing disabled by default.
+Each decode worker takes up to 64 requests from its ready queue and pads their
+KV histories to the longest context in the batch.
 
 ```bash
 modal run src/Modal/run_capacity.py
 ```
 
-Use `--no-stealing` to run the same workload with stealing disabled. Supply a new
-`--output` directory to save the JSON reports. The launcher prints observed output
+Use `--repeats 3` for
+three timed passes on the same GPU allocation and supply a new `--output`
+directory to save the JSON reports. The launcher prints observed output
 throughput and flags partial passes. The capacity path skips cached reference
-generation. The online benchmark still performs token-level reference checks.
+generation. The local CPU smoke benchmark performs token-level reference checks.
 
 ## Batched KV updates
 
@@ -431,15 +393,15 @@ overhead, rather than an end-to-end capacity benchmark.
 
 ```bash
 modal run src/Modal/run_profiler.py \
-  --workload-dir workloads/baseline --batch-size 64 \
-  --warmup-steps 4 --timing-steps 16 --trace-steps 2 \
-  --num-blocks 2048 --output results/decode-profile-b64
+  --workload-report results/random-no-stealing/baseline.json \
+  --output results/decode-profile-b20
 ```
 
 This allocates one A100-80GB and incurs GPU charges. Results are saved locally:
 
 - `report.json`: stream elapsed CUDA-event timing per batch, wall time, memory,
-  kernel event count, output consistency and cleanup.
+  component timings, context lengths and padding fraction, output consistency,
+  and cleanup.
 - `operators.txt`: operators ranked by self CUDA time. Compare copy/concatenation,
   padding, matrix operations and synchronization costs.
 - `decode.trace.json.gz`: compressed Chrome trace. Decompress it and open the

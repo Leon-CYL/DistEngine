@@ -24,7 +24,7 @@ image = (
 
 
 @app.function(
-    image=image, gpu="A100-80GB:4", cpu=8, memory=65536, timeout=900, volumes={"/cache": cache}
+    image=image, gpu="A100-80GB:8", cpu=8, memory=65536, timeout=900, volumes={"/cache": cache}
 )
 def benchmark(model, revision, requests, max_num_seqs):
     from vllm import LLM, SamplingParams
@@ -43,7 +43,7 @@ def benchmark(model, revision, requests, max_num_seqs):
         model=model,
         revision=revision,
         dtype="float32",
-        tensor_parallel_size=4,
+        tensor_parallel_size=8,
         max_model_len=2048,
         max_num_seqs=max_num_seqs,
         enable_prefix_caching=False,
@@ -73,7 +73,10 @@ def benchmark(model, revision, requests, max_num_seqs):
 
 
 @app.local_entrypoint()
-def main(report: str = "results/random-no-stealing/baseline.json", max_num_seqs: int = 64):
+def main(
+    report: str = "results/v1.1-distengine/baseline.json",
+    max_num_seqs: int = 64,
+):
     """Read a DistEngine capacity report and print vLLM throughput."""
     source = json.loads(Path(report).read_text())
     requests = source["workload"]["requests"]

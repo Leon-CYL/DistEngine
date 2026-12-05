@@ -307,19 +307,22 @@ class BatchedPagedKVCache:
         ):
             raise ValueError("Batch cache is a one-step view; layer already advanced")
 
-        # Two indexed writes replace two copies per request per layer.
+        self._write_layer(first, layer_index, k, v)
+        result = self._gather_layer(first, layer_index)
+        for cache, length in zip(self.caches, self.lengths):
+            cache.lengths[layer_index] = length + 1
+        self._appended_layers.add(layer_index)
+        return result
+
+    def _write_layer(self, first, layer_index, k, v):
         first.k_cache[layer_index, self.write_blocks, :, self.write_offsets, :] = k[:, :, 0, :]
         first.v_cache[layer_index, self.write_blocks, :, self.write_offsets, :] = v[:, :, 0, :]
 
-        # Gather straight into batched tensors; do not reconstruct, pad and
-        # concatenate each request separately. Mask padding with zero even if
-        # unused physical storage contains NaN or data from another request.
+    def _gather_layer(self, first, layer_index):
+        # Mask padding even when unused storage contains stale data or NaNs.
         result = []
         for storage in (first.k_cache, first.v_cache):
             gathered = storage[layer_index, self.read_blocks, :, self.read_offsets, :]
             gathered.masked_fill_(self.padding[:, :, None, None], 0)
             result.append(gathered.permute(0, 2, 1, 3).contiguous())
-        for cache, length in zip(self.caches, self.lengths):
-            cache.lengths[layer_index] = length + 1
-        self._appended_layers.add(layer_index)
         return tuple(result)

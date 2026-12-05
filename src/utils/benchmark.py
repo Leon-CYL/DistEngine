@@ -20,7 +20,7 @@ from distengine.coordinator import Coordinator
 from distengine.telemetry import GPUSampler, SystemSampler
 from distengine.workload import Workload, _workload_from_dict, generate_workload, replay_workload
 from utils.generation import generate_greedy_cached
-from utils.benchmark_io import source_identity, frozen_inputs, save_report
+from utils.benchmark_io import source_identity, save_report
 
 
 def smoke_workload():
@@ -38,15 +38,6 @@ def smoke_workload():
         for r, length in zip(requests, [1, 8, 16, 1, 8, 16])
     )
     return Workload(1, "poisson", 100, 42, requests)
-
-
-def comparison_order(repeats):
-    """Counterbalance adjacent pairs: off/on, on/off, off/on, ..."""
-    return [
-        mode
-        for pair in range(repeats)
-        for mode in ((False, True) if pair % 2 == 0 else (True, False))
-    ]
 
 
 def aggregate_runs(reports):
@@ -89,7 +80,6 @@ def run_benchmark(
     interval_s=0.25,
     limits=None,
     provenance=None,
-    frozen_files=None,
     num_blocks=64,
     block_size=16,
     max_held_requests=2,
@@ -101,7 +91,6 @@ def run_benchmark(
     prefill_workers=2,
     decode_workers=2,
     stealing_enabled=False,
-    compare_stealing=False,
     check_reference=True,
 ):
     if type(repeats) is not int or repeats <= 0 or interval_s <= 0:
@@ -123,10 +112,6 @@ def run_benchmark(
         raise ValueError("max_run_s must be finite and positive")
     if type(stealing_enabled) is not bool:
         raise ValueError("stealing_enabled must be a boolean")
-    if type(compare_stealing) is not bool:
-        raise ValueError("compare_stealing must be a boolean")
-    if compare_stealing and stealing_enabled:
-        raise ValueError("Choose compare_stealing or stealing_enabled, not both")
     kv_transport = "cpu" if cpu else "nccl"
     total_workers = prefill_workers + decode_workers
     limits = limits or LatencyLimits(2, 0.1, 10)
@@ -259,7 +244,7 @@ def run_benchmark(
                 from ray.experimental.collective import create_collective_group
 
                 if len({info["node_id"] for info in placement}) != 1:
-                    raise RuntimeError("This benchmark expects all four GPU actors on one node")
+                    raise RuntimeError("This benchmark expects all GPU actors on one node")
                 try:
                     topology = subprocess.run(
                         ["nvidia-smi", "topo", "-m"],
@@ -293,12 +278,9 @@ def run_benchmark(
                 print("PASS: NCCL CUDA tensor checks for every prefill/decode pair", flush=True)
         else:
             placement = [w.info() for w in workers]
-        modes = comparison_order(repeats) if compare_stealing else [stealing_enabled] * repeats
-        batch = decode_batch_size
-        for run, mode in enumerate(modes):
+        for run in range(repeats):
             factory = Coordinator
-            scheduling = dict(decode_batch_size=batch)
-            scheduling["stealing_enabled"] = mode
+            scheduling = dict(stealing_enabled=stealing_enabled, decode_batch_size=decode_batch_size)
             warm = factory(workers[:prefill_workers], workers[prefill_workers:], **scheduling)
             longest = max(workload.requests, key=lambda r: len(r.prompt_token_ids))
             for i in range(warmup_requests):
@@ -412,8 +394,12 @@ def run_benchmark(
             reports.append(
                 {
                     "run": run,
-                    "decode_batch_size": batch,
-                    "stealing_enabled": mode,
+                    "decode_batch_size": decode_batch_size,
+                    "decode_padding_fraction": (
+                        c.decode_padded_slots / (c.decode_context_slots + c.decode_padded_slots)
+                        if c.decode_context_slots else None
+                    ),
+                    "stealing_enabled": stealing_enabled,
                     "complete": complete,
                     "stop_reason": "drained" if complete else "measured-time limit",
                     "not_submitted": len(workload.requests) - request_report["submitted"],
@@ -433,7 +419,8 @@ def run_benchmark(
             )
             label = "MISMATCH" if validation["mismatches"] else "PASS" if complete else "PARTIAL"
             print(
-                f"{label} run {run + 1}/{len(modes)}: batch={batch}, {len(outputs)}/{len(workload.requests)} completed, "
+                f"{label} run {run + 1}/{repeats}: batch={decode_batch_size}, "
+                f"{len(outputs)}/{len(workload.requests)} completed, "
                 f"{request_report['duration_s']:.3f}s; {observed_tokens} tokens "
                 f"({request_report['observed_output_tokens_per_s']:.2f} tokens/s)",
                 flush=True,
@@ -443,17 +430,8 @@ def run_benchmark(
             if not complete:
                 break
         summary = aggregate_runs(reports)
-        comparison = (
-            {
-                name: aggregate_runs([r for r in reports if r["stealing_enabled"] == enabled])
-                for name, enabled in (("no-stealing", False), ("stealing", True))
-            }
-            if compare_stealing
-            else None
-        )
         correctness_failed = any(r["validation"]["status"] == "failed" for r in reports)
         return {
-            "stage": 22 if compare_stealing else 21,
             "correctness_failed": correctness_failed,
             "status": "correctness-failed"
             if correctness_failed
@@ -464,15 +442,9 @@ def run_benchmark(
                 if cpu
                 else ("calibration-passed" if max_run_s is not None else "baseline-passed")
             ),
-            "purpose": "paired-stealing-comparison"
-            if compare_stealing
-            else "calibration"
-            if max_run_s is not None
-            else "baseline",
+            "purpose": "calibration" if max_run_s is not None else "baseline",
             "complete": all(r["complete"] for r in reports),
-            "stealing_enabled": None if compare_stealing else stealing_enabled,
-            "comparison": comparison,
-            "comparison_order": modes if compare_stealing else None,
+            "stealing_enabled": stealing_enabled,
             "model": model_id,
             "revision": revision,
             "dtype": "float32",
@@ -498,8 +470,7 @@ def run_benchmark(
                 "max_run_s": max_run_s,
                 "executed_repeats": len(reports),
                 "warmup_policy": "longest prompt, unchanged output limit/EOS",
-                "compare_stealing": compare_stealing,
-                "planned_measured_passes": len(modes),
+                "planned_measured_passes": repeats,
                 "goodput_limits": asdict(limits),
                 "required_gpu_family": gpu_family,
                 "min_gpu_memory_gib": min_gpu_memory_gib,
@@ -510,12 +481,11 @@ def run_benchmark(
                 ),
             },
             "provenance": provenance,
-            "frozen_files": frozen_files,
             "workload": asdict(workload),
             "runs": reports,
-            "aggregate": {} if compare_stealing else summary["aggregate"],
+            "aggregate": summary["aggregate"],
             "cleanup": cleanup_state,
-            "latency_across_runs": {} if compare_stealing else summary["latency_across_runs"],
+            "latency_across_runs": summary["latency_across_runs"],
             "limitations": [
                 (
                     "Periodic worker state is cached from completed operations; snapshot ages and in-flight flags are included."
@@ -523,7 +493,8 @@ def run_benchmark(
                     else "State samples are at tick boundaries and may miss transient peaks."
                 ),
                 "Polling/RPC and explicit CUDA synchronization overhead is included.",
-                "Worker idle is wall time outside measured operations, not GPU idle. NCCL receive time precedes import execution; kv_handoffs records end-to-end driver-observed handoff time.",
+                "Worker idle is wall time outside measured operations, not GPU idle.",
+                "KV handoff time measures export through import acknowledgment.",
                 "GPU utilization is nvidia-smi's sampled window, not per-kernel timing.",
                 "Time-limited reports censor unfinished requests; completed-only latencies are not a full baseline.",
                 "Soft deadlines are checked between calls and may overrun one blocking operation.",
@@ -586,8 +557,8 @@ def main():
         cpu=True,
         repeats=args.repeats,
         interval_s=0.01,
-        provenance=source_identity(root),
         decode_batch_size=args.decode_batch_size,
+        provenance=source_identity(root),
     )
     save_report(report, args.output)
     print(f"Saved {args.output / 'baseline.json'}")
