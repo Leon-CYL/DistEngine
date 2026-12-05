@@ -1,5 +1,7 @@
 # DistEngine
 
+![DistEngine cartoon banner](DistEngine.png)
+
 DistEngine is a distributed inference engine for TinyLlama, inspired by [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin). It runs prefill and decode independently across GPU workers, with paged KV storage, continuous decode batching, and optional work stealing to balance prefill queues. Ray coordinates the workers, and Modal runs the GPU benchmark.
 
 ## Benchmark results
