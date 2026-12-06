@@ -25,19 +25,37 @@ Reported averages over three passes per configuration on four A100-80GB GPUs (tw
 
 ### Eight-GPU random workload benchmark
 
-| Metric | DistEngine (2 prefill / 6 decode) | vLLM (TP=8) |
+Both engines ran one timed pass on separate eight-A100-80GB allocations with
+the same seed-0 TinyLlama workload. vLLM used eight independent single-GPU
+replicas, each assigned a round-robin partition of 32 requests.
+
+| Metric | DistEngine (2 prefill / 6 decode) | vLLM (8 single-GPU replicas) |
 | --- | ---: | ---: |
 | Completed requests | 256/256 | 256/256 |
 | Input tokens | 142,827 | 142,827 |
 | Output tokens | 133,966 | 133,966 |
-| Runtime (s) | 100.091 | 173.798 |
-| Output throughput (tokens/s) | 1,338.45 | 770.82 |
-| Request throughput (requests/s) | 2.558 | 1.473 |
-| Output tokens/s per allocated GPU | 167.31 | 96.35 |
+| Runtime (s) | 100.091 | 67.365 |
+| Output throughput (tokens/s) | 1,338.45 | 1,988.66 |
+| Request throughput (requests/s) | 2.558 | 3.800 |
+| Output tokens/s per allocated GPU | 167.31 | 248.58 |
 | Decode KV padding | 38.3% | Unmeasured |
 
-DistEngine delivered **73.6% higher output throughput** and
-**42.4% shorter runtime** than the tested vLLM configuration.
+In these single passes, vLLM’s eight-replica setup delivered **48.6% higher output throughput** and **32.7% shorter runtime** than DistEngine.
+
+#### vLLM per-replica results
+
+| Replica | Completed requests | Output tokens | Runtime (s) |
+| --- | ---: | ---: | ---: |
+| 0 | 32 | 16,975 | 52.074 |
+| 1 | 32 | 16,504 | 60.841 |
+| 2 | 32 | 15,662 | 54.112 |
+| 3 | 32 | 14,494 | 47.865 |
+| 4 | 32 | 21,860 | 67.365 |
+| 5 | 32 | 16,034 | 57.429 |
+| 6 | 32 | 14,950 | 54.433 |
+| 7 | 32 | 17,487 | 55.886 |
+
+Aggregate runtime runs from the common start signal to the last replica finishing. [vLLM Modal run](https://modal.com/apps/leonlin0106/main/ap-V2LAaOaNK2mLE9oqJNpWVB)
 
 #### Request latency
 

@@ -257,8 +257,8 @@ remain in the active implementation.
 ## Run the GPU benchmark
 
 Run from the repository root after setup. DistEngine uses two prefill workers
-and six decode workers. vLLM replays the saved workload with eight-way tensor
-parallelism.
+and six decode workers. vLLM replays the saved workload with eight single-GPU
+replicas, each running a full copy of the model.
 
 ```bash
 modal run src/Modal/run_capacity.py --output results/v1.1-distengine

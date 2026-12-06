@@ -1,10 +1,8 @@
 import torch
 from transformers import AutoModelForCausalLM, LlamaConfig
 
+from models import MODEL_ID, REVISION
 from models.llama import LlamaForCausalLM
-
-MODEL_ID = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-REVISION = "fe8a4ea1ffedaf415f4da2f062534de366a451e6"
 
 
 def load_model(device: torch.device) -> LlamaForCausalLM:
